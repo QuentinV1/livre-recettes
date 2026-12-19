@@ -815,22 +815,17 @@ export async function extractRecipeWithTesseract(
   return draft;
 }
 
-/**
- * Extraction structurée via Google Gemini Vision API (si clé fournie par l'utilisateur).
- */
-export async function extractRecipeWithGeminiVision(
-  apiKey: string,
-  rectoDataUrl?: string,
-  versoDataUrl?: string
-): Promise<ParsedRecipeDraft> {
-  const parts: Array<Record<string, unknown>> = [
-    {
-      text: `Analyse ces photos d'une fiche recette HelloFresh (recto et/ou verso) et extrais un JSON strict sans markdown.
-Structure connue de la fiche :
+function buildGeminiRecipePrompt(paraphraseFallback: boolean): string {
+  const modeRule = paraphraseFallback
+    ? `\nRÈGLE CRITIQUE ANTI-COPIE : Ne recopie AUCUNE phrase ni formulation imprimée sur la fiche. Réécris entièrement chaque titre d'étape, chaque sous-étape et chaque astuce avec tes propres mots sous forme de notes de cuisine personnelles synthétiques (phrases courtes à l'impératif). Seules les données factuelles (ingrédients, quantités, unités, temps, températures, valeurs nutritionnelles, allergènes) restent exactes.\n`
+    : '';
+
+  return `Analyse ces photos d'une fiche recette (recto et/ou verso) et extrais un JSON strict sans markdown.
+Organisation connue de la fiche :
 - RECTO : en haut le numéro ("Recette XXX"), le titre, le sous-titre, les tags colorés (ex: Épicé, Végétarien), et le temps de préparation (ex: "À table dans : 35 - 45 Min"). En grand au centre/gauche, la photo du plat cuisiné. À droite la liste visuelle des ingrédients de la box.
 - VERSO colonne gauche : "Mes ustensiles", "Ingrédients pour X personnes" (dans la box), "À ajouter vous-même" (fromPantry: true), "Valeurs nutritionnelles" (Par portion / Pour 100 g), et "Allergènes".
 - VERSO partie droite : grille des étapes (généralement 6). Chaque étape a un titre, des sous-étapes (bullet points) et parfois "L'ASTUCE DU CHEF".
-
+${modeRule}
 Retourne exactement ce JSON valide en français :
 {
   "title": "Titre du plat",
@@ -847,7 +842,7 @@ Retourne exactement ce JSON valide en français :
   ],
   "stepDetails": [
     {
-      "title": "Chop, chop, chop",
+      "title": "Préparation des légumes",
       "bullets": ["Sous-étape 1...", "Sous-étape 2..."],
       "chefTip": "Astuce du chef si présente, sinon null"
     }
@@ -857,51 +852,68 @@ Retourne exactement ce JSON valide en français :
   ],
   "allergens": "Texte des allergènes"
 }
-Pour "dishBox" : indique les coordonnées normalisées [ymin, xmin, ymax, xmax] (entiers de 0 à 1000) encadrant uniquement la grande photo du plat cuisiné sur la première image (recto), sans inclure le titre ni la colonne des ingrédients. Mets null si aucune photo de plat n'est visible.`,
-    },
-  ];
+Pour "dishBox" : indique les coordonnées normalisées [ymin, xmin, ymax, xmax] (entiers de 0 à 1000) encadrant uniquement la grande photo du plat cuisiné sur la première image (recto), sans inclure le titre ni la colonne des ingrédients. Mets null si aucune photo de plat n'est visible.`;
+}
+
+function isRecitationError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\brecitation\b|copyrighted/i.test(msg);
+}
+
+/**
+ * Extraction structurée via Firebase AI Logic (Gemini Vision) avec repli clé API éventuelle.
+ */
+export async function extractRecipeWithGeminiVision(
+  apiKey: string,
+  rectoDataUrl?: string,
+  versoDataUrl?: string
+): Promise<ParsedRecipeDraft> {
+  const imageParts: Array<{ mimeType: string; data: string }> = [];
 
   for (const dataUrl of [rectoDataUrl, versoDataUrl]) {
     if (!dataUrl || !dataUrl.startsWith('data:image/')) continue;
     const [header, base64] = dataUrl.split(',');
     const mimeType = header.match(/data:(.*?);/)?.[1] ?? 'image/jpeg';
-    parts.push({
-      inline_data: {
-        mime_type: mimeType,
-        data: base64,
-      },
-    });
+    imageParts.push({ mimeType, data: base64 });
   }
 
   const models = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
   let rawJson = '';
+  let hitRecitation = false;
 
   if (app) {
     const ai = getAI(app, { backend: new GoogleAIBackend() });
-    const aiParts: (string | Part)[] = [
-      String(parts[0].text ?? ''),
-      ...parts.slice(1).map((p) => {
-        const inline = p.inline_data as { mime_type: string; data: string };
-        return { type: 'inlineData', inlineData: { mimeType: inline.mime_type, data: inline.data } } as Part;
-      }),
-    ];
+    const inlineParts: Part[] = imageParts.map((img) => ({
+      type: 'inlineData',
+      inlineData: { mimeType: img.mimeType, data: img.data },
+    }) as Part);
 
     let lastAiError: unknown;
     for (const modelName of models) {
-      const model = getGenerativeModel(ai, {
-        model: modelName,
-        generationConfig: {
-          responseMimeType: 'application/json',
-          temperature: 0.15,
-        },
-      });
+      let useStrictParaphrase = hitRecitation;
       for (let attempt = 0; attempt < 2; attempt++) {
+        const promptText = buildGeminiRecipePrompt(useStrictParaphrase);
+        const model = getGenerativeModel(ai, {
+          model: modelName,
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: useStrictParaphrase ? 0.65 : 0.15,
+          },
+        });
         try {
-          const res = await model.generateContent(aiParts);
+          const res = await model.generateContent([promptText, ...inlineParts]);
           rawJson = res.response.text() || '{}';
           break;
         } catch (err) {
           lastAiError = err;
+          if (isRecitationError(err)) {
+            hitRecitation = true;
+            if (!useStrictParaphrase) {
+              useStrictParaphrase = true;
+              continue;
+            }
+            break;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           const isTransient = /\b(500|503|429)\b|internal|unavailable|overloaded|network/i.test(msg);
           if (isTransient && attempt === 0) {
@@ -914,6 +926,11 @@ Pour "dishBox" : indique les coordonnées normalisées [ymin, xmin, ymax, xmax] 
       if (rawJson) break;
     }
     if (!rawJson) {
+      if (hitRecitation) {
+        throw new Error(
+          "Le filtre anti-récitation de Gemini a bloqué la lecture de cette fiche imprimée. Réessayez ou utilisez l'OCR local pour cette recette."
+        );
+      }
       throw new Error(
         lastAiError instanceof Error
           ? `Erreur Firebase AI Logic : ${lastAiError.message}`
@@ -924,21 +941,31 @@ Pour "dishBox" : indique les coordonnées normalisées [ymin, xmin, ymax, xmax] 
     if (!apiKey) {
       throw new Error('Firebase AI Logic non initialisé et aucune clé API fournie.');
     }
-    const requestBody = JSON.stringify({
-      contents: [{ parts }],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        temperature: 0.15,
-      },
-    });
 
-    let response: Response | undefined;
     let lastErrorStatus = 0;
     let lastErrorText = '';
 
     for (const model of models) {
+      let useStrictParaphrase = hitRecitation;
       for (let attempt = 0; attempt < 2; attempt++) {
-        response = await fetch(
+        const requestBody = JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: buildGeminiRecipePrompt(useStrictParaphrase) },
+                ...imageParts.map((img) => ({
+                  inline_data: { mime_type: img.mimeType, data: img.data },
+                })),
+              ],
+            },
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: useStrictParaphrase ? 0.65 : 0.15,
+          },
+        });
+
+        const response = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
           {
             method: 'POST',
@@ -947,7 +974,20 @@ Pour "dishBox" : indique les coordonnées normalisées [ymin, xmin, ymax, xmax] 
           }
         );
 
-        if (response.ok) break;
+        if (response.ok) {
+          const data = await response.json();
+          const finishReason = data?.candidates?.[0]?.finishReason;
+          if (finishReason === 'RECITATION') {
+            hitRecitation = true;
+            if (!useStrictParaphrase) {
+              useStrictParaphrase = true;
+              continue;
+            }
+            break;
+          }
+          rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
+          break;
+        }
 
         lastErrorStatus = response.status;
         lastErrorText = await response.text();
@@ -963,10 +1003,15 @@ Pour "dishBox" : indique les coordonnées normalisées [ymin, xmin, ymax, xmax] 
         throw new Error(`Erreur API Gemini (${lastErrorStatus}) : ${lastErrorText.slice(0, 180)}`);
       }
 
-      if (response?.ok) break;
+      if (rawJson) break;
     }
 
-    if (!response || !response.ok) {
+    if (!rawJson) {
+      if (hitRecitation) {
+        throw new Error(
+          "Le filtre anti-récitation de Gemini a bloqué la lecture de cette fiche imprimée. Réessayez ou utilisez l'OCR local pour cette recette."
+        );
+      }
       if (lastErrorStatus === 503 || lastErrorStatus === 429) {
         throw new Error(
           `Les serveurs Gemini sont temporairement surchargés (${lastErrorStatus}). Réessayez dans quelques instants ou utilisez l'OCR local.`
@@ -974,9 +1019,6 @@ Pour "dishBox" : indique les coordonnées normalisées [ymin, xmin, ymax, xmax] 
       }
       throw new Error(`Erreur API Gemini (${lastErrorStatus}) : ${lastErrorText.slice(0, 180)}`);
     }
-
-    const data = await response.json();
-    rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
   }
 
   const parsed = JSON.parse(rawJson);
